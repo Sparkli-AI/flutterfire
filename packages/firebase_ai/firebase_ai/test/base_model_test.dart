@@ -124,6 +124,58 @@ void main() {
       expect(headers.length, 2);
     });
 
+    test('firebaseTokens omits App Check when the provider fails', () async {
+      final mockAppCheck = MockFirebaseAppCheck();
+      when(
+        mockAppCheck.getToken(),
+      ).thenThrow(FirebaseException(plugin: 'app-check', code: 'throttled'));
+      final mockAuth = MockFirebaseAuth();
+      final mockUser = MockUser();
+      when(mockUser.getIdToken()).thenAnswer((_) async => 'test-id-token');
+      when(mockAuth.currentUser).thenReturn(mockUser);
+      final tokenFunction = BaseModel.firebaseTokens(
+        mockAppCheck,
+        mockAuth,
+        null,
+        false,
+      );
+      final headers = await tokenFunction();
+      expect(headers.containsKey('X-Firebase-AppCheck'), isFalse);
+      expect(headers['Authorization'], 'Firebase test-id-token');
+    });
+
+    test(
+      'firebaseTokens omits App Check when a limited-use token fails',
+      () async {
+        final mockAppCheck = MockFirebaseAppCheck();
+        when(mockAppCheck.getLimitedUseToken()).thenThrow(
+          FirebaseException(plugin: 'app-check', code: 'recaptcha-error'),
+        );
+        final tokenFunction = BaseModel.firebaseTokens(
+          mockAppCheck,
+          null,
+          null,
+          true,
+        );
+        final headers = await tokenFunction();
+        expect(headers.containsKey('X-Firebase-AppCheck'), isFalse);
+        expect(headers['x-goog-api-client'], contains('gl-dart'));
+      },
+    );
+
+    test('firebaseTokens rethrows errors that are not FirebaseException', () {
+      final mockAppCheck = MockFirebaseAppCheck();
+      final notActivated = Exception('activate() must be called first');
+      when(mockAppCheck.getToken()).thenThrow(notActivated);
+      final tokenFunction = BaseModel.firebaseTokens(
+        mockAppCheck,
+        null,
+        null,
+        false,
+      );
+      expect(tokenFunction(), throwsA(same(notActivated)));
+    });
+
     test('firebaseTokens includes Auth ID token if available', () async {
       final mockAuth = MockFirebaseAuth();
       final mockUser = MockUser();

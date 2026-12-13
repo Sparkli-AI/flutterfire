@@ -14,6 +14,7 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer';
 
 import 'package:firebase_app_check/firebase_app_check.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -293,11 +294,17 @@ abstract class BaseModel {
       headers['x-goog-api-client'] =
           'gl-dart/$packageVersion fire/$packageVersion';
       if (effectiveAppCheck != null) {
-        final appCheckToken = useLimitedUseAppCheckTokens == true
-            ? await effectiveAppCheck.getLimitedUseToken()
-            : await effectiveAppCheck.getToken();
-        if (appCheckToken != null) {
-          headers['X-Firebase-AppCheck'] = appCheckToken;
+        // Best effort: on failure, send the request without App Check and let
+        // the server decide.
+        try {
+          final appCheckToken = useLimitedUseAppCheckTokens == true
+              ? await effectiveAppCheck.getLimitedUseToken()
+              : await effectiveAppCheck.getToken();
+          if (appCheckToken != null) {
+            headers['X-Firebase-AppCheck'] = appCheckToken;
+          }
+        } on FirebaseException catch (e) {
+          log('Unable to obtain a valid App Check token', error: e);
         }
       }
       if (effectiveAuth != null) {
