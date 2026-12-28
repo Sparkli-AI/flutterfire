@@ -1,3 +1,10 @@
+## Unreleased
+
+ - **FEAT**: expose the optional Live realtime input setting for interim transcript timestamps.
+
+ - **FEAT**: expose Live transcription configuration, language and speaker metadata, utterance offsets, and word timing when supported by the model and backend.
+ - **FEAT**: expose interim input transcriptions and generation completion separately from turn completion.
+
 ## 5.3.0
 
  - **FIX**(firebase_ai): export LiveServerSetupComplete ([#18963](https://github.com/firebase/flutterfire/issues/18963)). ([4d87bf08](https://github.com/firebase/flutterfire/commit/4d87bf088dbac60feab9c84b1394eab9fce20438))

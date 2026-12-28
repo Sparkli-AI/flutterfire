@@ -70,6 +70,7 @@ export 'src/live_api.dart'
         ActivityDetectionConfig,
         ActivityHandling,
         AudioTranscriptionConfig,
+        AudioTranscriptionMode,
         ContextWindowCompressionConfig,
         GoingAwayNotice,
         LiveGenerationConfig,
@@ -87,7 +88,8 @@ export 'src/live_api.dart'
         SlidingWindow,
         Transcription,
         TurnCoverage,
-        VoiceActivityType;
+        VoiceActivityType,
+        WordInfo;
 export 'src/live_session.dart' show LiveSession;
 export 'src/mime_types.dart' show FirebaseAIMimeTypes;
 export 'src/schema.dart' show JSONSchema, Schema, SchemaType;

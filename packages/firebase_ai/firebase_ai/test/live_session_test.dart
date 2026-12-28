@@ -76,6 +76,47 @@ class FakeWebSocketChannel implements WebSocketChannel {
 }
 
 void main() {
+  test('transcription options survive setup and session resumption', () async {
+    final channels = <FakeWebSocketChannel>[];
+    final session = await LiveSession.create(
+      uri: 'wss://example.com/ws',
+      headersProvider: () => {},
+      modelString: 'projects/p/models/m',
+      liveGenerationConfig: LiveGenerationConfig(
+        inputAudioTranscription: const AudioTranscriptionConfig(
+          languageCodes: ['en-US'],
+          customVocabulary: ['Sparkli'],
+          mode: AudioTranscriptionMode.verbatim,
+        ),
+        outputAudioTranscription: const AudioTranscriptionConfig(
+          wordTimestamp: true,
+        ),
+      ),
+      connector: (uri, headers) {
+        final channel = FakeWebSocketChannel();
+        channels.add(channel);
+        return channel;
+      },
+    );
+    addTearDown(session.close);
+
+    await session.resumeSession(
+      sessionResumption: SessionResumptionConfig.resume('resume-handle'),
+    );
+    expect(channels, hasLength(2));
+    for (final channel in channels) {
+      final message = jsonDecode(channel.sentMessages.single as String) as Map;
+      final setup = message['setup'] as Map;
+      expect(setup['input_audio_transcription'], {
+        'languageCodes': ['en-US'],
+        'customVocabulary': ['Sparkli'],
+        'mode': 'VERBATIM',
+      });
+      expect(setup['output_audio_transcription'], {'wordTimestamp': true});
+      expect(setup['generation_config'], isEmpty);
+    }
+  });
+
   group('LiveSession Tests', () {
     test('processes String messages from WebSocket on Web', () async {
       final fakeWs = FakeWebSocketChannel();

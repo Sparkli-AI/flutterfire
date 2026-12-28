@@ -31,6 +31,14 @@ void main() {
       expect(response.message, isA<public_api.LiveServerSetupComplete>());
     });
 
+    test('transcription types are publicly exported', () {
+      expect(const public_api.WordInfo(word: 'hello'), isA<WordInfo>());
+      expect(
+        public_api.AudioTranscriptionMode.verbatim,
+        AudioTranscriptionMode.verbatim,
+      );
+    });
+
     test('SpeechConfig toJson() returns correct JSON', () {
       final speechConfigWithVoice = SpeechConfig(voiceName: 'Aoede');
       expect(speechConfigWithVoice.toJson(), {
@@ -509,13 +517,184 @@ void main() {
       'LiveGenerationConfig with transcriptions toJson() returns correct JSON',
       () {
         final liveGenerationConfig = LiveGenerationConfig(
-          inputAudioTranscription: AudioTranscriptionConfig(),
-          outputAudioTranscription: AudioTranscriptionConfig(),
+          inputAudioTranscription: const AudioTranscriptionConfig(),
+          outputAudioTranscription: const AudioTranscriptionConfig(),
         );
         // Explicitly, these two config should not exist in the toJson()
         expect(liveGenerationConfig.toJson(), {});
       },
     );
+
+    group('AudioTranscriptionConfig', () {
+      test('keeps the existing empty configuration', () {
+        expect(const AudioTranscriptionConfig().toJson(), isEmpty);
+      });
+
+      test('serializes recognition and timing options', () {
+        expect(
+          const AudioTranscriptionConfig(
+            languageCodes: ['en-US', 'es-ES'],
+            customVocabulary: ['Sparkli'],
+            wordTimestamp: true,
+            diarization: true,
+            mode: AudioTranscriptionMode.verbatim,
+          ).toJson(),
+          {
+            'languageCodes': ['en-US', 'es-ES'],
+            'customVocabulary': ['Sparkli'],
+            'wordTimestamp': true,
+            'diarization': true,
+            'mode': 'VERBATIM',
+          },
+        );
+      });
+
+      test('preserves explicit false, empty lists and smart editing text', () {
+        expect(
+          const AudioTranscriptionConfig(
+            languageCodes: [],
+            customVocabulary: [],
+            wordTimestamp: false,
+            diarization: false,
+            mode: AudioTranscriptionMode.smart,
+            sourceText: 'Meet on Tuesday.',
+          ).toJson(),
+          {
+            'languageCodes': [],
+            'customVocabulary': [],
+            'wordTimestamp': false,
+            'diarization': false,
+            'mode': 'SMART',
+            'sourceText': 'Meet on Tuesday.',
+          },
+        );
+      });
+    });
+
+    for (final key in [
+      'inputTranscription',
+      'outputTranscription',
+      'interimInputTranscription',
+    ]) {
+      group(key, () {
+        Transcription? parseTranscription(Map<String, Object?>? json) {
+          final content =
+              parseServerResponse({
+                    'serverContent': {key: json},
+                  }).message
+                  as LiveServerContent;
+          return switch (key) {
+            'inputTranscription' => content.inputTranscription,
+            'outputTranscription' => content.outputTranscription,
+            _ => content.interimInputTranscription,
+          };
+        }
+
+        test('parses utterance and word timing without model content', () {
+          final transcript = parseTranscription({
+            'text': 'Hello world',
+            'finished': false,
+            'languageCode': 'en-US',
+            'speakerLabel': 'spk_1',
+            'startOffset': '0s',
+            'endOffset': '2.520s',
+            'words': [
+              {'word': 'Hello', 'startOffset': '0s', 'endOffset': '1.000001s'},
+              {'word': 'world', 'startOffset': '1.25s', 'endOffset': '2.520s'},
+            ],
+            'futureField': true,
+          })!;
+          expect(transcript.text, 'Hello world');
+          expect(transcript.finished, isFalse);
+          expect(transcript.languageCode, 'en-US');
+          expect(transcript.speakerLabel, 'spk_1');
+          expect(transcript.startOffset, Duration.zero);
+          expect(transcript.endOffset, const Duration(milliseconds: 2520));
+          expect(transcript.words, hasLength(2));
+          expect(transcript.words![0].word, 'Hello');
+          expect(transcript.words![0].startOffset, Duration.zero);
+          expect(
+            transcript.words![0].endOffset,
+            const Duration(seconds: 1, microseconds: 1),
+          );
+          expect(transcript.words![1].word, 'world');
+          expect(
+            transcript.words![1].startOffset,
+            const Duration(milliseconds: 1250),
+          );
+          expect(
+            transcript.words![1].endOffset,
+            const Duration(milliseconds: 2520),
+          );
+        });
+
+        test('handles older, empty and null transcripts', () {
+          expect(parseTranscription(null), isNull);
+          final transcript = parseTranscription({'text': 'hello'})!;
+          expect(transcript.text, 'hello');
+          expect(transcript.finished, isNull);
+          expect(transcript.languageCode, isNull);
+          expect(transcript.speakerLabel, isNull);
+          expect(transcript.startOffset, isNull);
+          expect(transcript.endOffset, isNull);
+          expect(transcript.words, isNull);
+          expect(parseTranscription({})!.text, isNull);
+          expect(parseTranscription({'words': []})!.words, isEmpty);
+        });
+
+        test('keeps text when timing is absent or invalid', () {
+          final transcript = parseTranscription({
+            'text': 'hello',
+            'startOffset': 'invalid',
+            'endOffset': null,
+            'words': [
+              {
+                'word': 'hello',
+                'startOffset': 'NaNs',
+                'endOffset': 'Infinitys',
+              },
+              <String, Object?>{},
+            ],
+          })!;
+          expect(transcript.text, 'hello');
+          expect(transcript.startOffset, isNull);
+          expect(transcript.endOffset, isNull);
+          expect(transcript.words![0].word, 'hello');
+          expect(transcript.words![0].startOffset, isNull);
+          expect(transcript.words![0].endOffset, isNull);
+          expect(transcript.words![1].word, isNull);
+          expect(transcript.words![1].startOffset, isNull);
+          expect(transcript.words![1].endOffset, isNull);
+        });
+      });
+    }
+
+    test('generation completion is independent of turn completion', () {
+      final generated =
+          parseServerResponse({
+                'serverContent': {
+                  'generationComplete': true,
+                  'turnComplete': false,
+                },
+              }).message
+              as LiveServerContent;
+      expect(generated.generationComplete, isTrue);
+      expect(generated.turnComplete, isFalse);
+      final interrupted =
+          parseServerResponse({
+                'serverContent': {'interrupted': true, 'turnComplete': true},
+              }).message
+              as LiveServerContent;
+      expect(interrupted.generationComplete, isNull);
+      expect(interrupted.interrupted, isTrue);
+      expect(interrupted.turnComplete, isTrue);
+      final generating =
+          parseServerResponse({
+                'serverContent': {'generationComplete': false},
+              }).message
+              as LiveServerContent;
+      expect(generating.generationComplete, isFalse);
+    });
 
     test('parseServerMessage parses serverContent with transcriptions', () {
       final jsonObject = {
@@ -562,6 +741,18 @@ void main() {
 
       final emptyConfig = ActivityDetectionConfig();
       expect(emptyConfig.toJson(), {});
+    });
+
+    test('interim timestamp option preserves omitted and explicit values', () {
+      expect(RealtimeInputConfig().toJson(), isEmpty);
+      for (final enabled in [true, false]) {
+        expect(
+          RealtimeInputConfig(
+            interimTranscriptTimestampEnabled: enabled,
+          ).toJson(),
+          {'interim_transcript_timestamp_enabled': enabled},
+        );
+      }
     });
 
     test('RealtimeInputConfig toJson() returns correct JSON', () {

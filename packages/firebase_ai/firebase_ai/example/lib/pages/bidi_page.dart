@@ -258,8 +258,8 @@ class BidiSessionController extends ChangeNotifier {
     final config = LiveGenerationConfig(
       speechConfig: SpeechConfig(voiceName: 'Fenrir'),
       responseModalities: [ResponseModalities.audio],
-      inputAudioTranscription: AudioTranscriptionConfig(),
-      outputAudioTranscription: AudioTranscriptionConfig(),
+      inputAudioTranscription: const AudioTranscriptionConfig(),
+      outputAudioTranscription: const AudioTranscriptionConfig(),
       realtimeInputConfig: realtimeInputConfig,
     );
 

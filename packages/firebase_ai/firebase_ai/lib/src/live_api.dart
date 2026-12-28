@@ -21,9 +21,73 @@ import 'error.dart';
 import 'utils/proto_duration.dart';
 
 /// The audio transcription configuration.
+///
+/// Including this configuration enables transcription. Optional features depend
+/// on the selected model and backend; setting a field does not guarantee that
+/// a Live model supports it.
 class AudioTranscriptionConfig {
+  /// Creates an audio transcription configuration.
+  const AudioTranscriptionConfig({
+    this.languageCodes,
+    this.customVocabulary,
+    this.wordTimestamp,
+    this.diarization,
+    this.mode,
+    this.sourceText,
+  });
+
+  /// BCP-47 hints for languages in the audio. Omit for automatic detection.
+  final List<String>? languageCodes;
+
+  /// Phrases to help the recognizer identify names and specialized vocabulary.
+  final List<String>? customVocabulary;
+
+  /// Requests word timing where supported by the model and backend.
+  ///
+  /// Incompatible with [AudioTranscriptionMode.smart]. Some Live models support
+  /// only utterance timing and do not support this option.
+  final bool? wordTimestamp;
+
+  /// Requests speaker labels where supported by the model and backend.
+  ///
+  /// Incompatible with [AudioTranscriptionMode.smart].
+  final bool? diarization;
+
+  /// How to transcribe speech. The server defaults to verbatim transcription.
+  final AudioTranscriptionMode? mode;
+
+  /// Existing text to replace using spoken editing instructions in smart mode.
+  ///
+  /// Live models supporting this feature require manual activity detection.
+  final String? sourceText;
+
   // ignore: public_member_api_docs
-  Map<String, Object?> toJson() => {};
+  Map<String, Object?> toJson() => {
+    if (languageCodes case final languageCodes?) 'languageCodes': languageCodes,
+    if (customVocabulary case final customVocabulary?)
+      'customVocabulary': customVocabulary,
+    if (wordTimestamp case final wordTimestamp?) 'wordTimestamp': wordTimestamp,
+    if (diarization case final diarization?) 'diarization': diarization,
+    if (mode case final mode?) 'mode': mode.value,
+    if (sourceText case final sourceText?) 'sourceText': sourceText,
+  };
+}
+
+/// How speech is converted to transcript text.
+enum AudioTranscriptionMode {
+  /// Preserves spoken wording, including repetitions and filler words.
+  verbatim('VERBATIM'),
+
+  /// Cleans up disfluencies, grammar, and formatting.
+  ///
+  /// Incompatible with word timestamps and diarization. Live models supporting
+  /// this mode require manual activity detection.
+  smart('SMART');
+
+  const AudioTranscriptionMode(this.value);
+
+  /// The JSON wire string value.
+  final String value;
 }
 
 /// Configures the sliding window context compression mechanism.
@@ -110,6 +174,7 @@ final class RealtimeInputConfig {
     this.automaticActivityDetection,
     this.activityHandling,
     this.turnCoverage,
+    this.interimTranscriptTimestampEnabled,
   });
 
   /// Configures automatic activity detection on the model.
@@ -121,6 +186,13 @@ final class RealtimeInputConfig {
   /// Defines which input is included in the user's turn, relative to the starting and ending of the activity.
   final TurnCoverage? turnCoverage;
 
+  /// Requests interim transcript timestamps where supported by the backend.
+  ///
+  /// Null leaves the server default unchanged. This does not request word
+  /// timestamps or guarantee timing on final input or output transcripts.
+  /// See https://aistudio.google.com/api-reference/live#RealtimeInputConfig.
+  final bool? interimTranscriptTimestampEnabled;
+
   // ignore: public_member_api_docs
   Map<String, Object?> toJson() => {
     if (automaticActivityDetection case final automaticActivityDetection?)
@@ -129,6 +201,8 @@ final class RealtimeInputConfig {
       'activity_handling': activityHandling.value,
     if (turnCoverage case final turnCoverage?)
       'turn_coverage': turnCoverage.value,
+    if (interimTranscriptTimestampEnabled case final enabled?)
+      'interim_transcript_timestamp_enabled': enabled,
   };
 }
 
@@ -289,13 +363,62 @@ class LiveServerSetupComplete implements LiveServerMessage {}
 /// Audio transcription message.
 class Transcription {
   // ignore: public_member_api_docs
-  const Transcription({this.text, this.finished});
+  const Transcription({
+    this.text,
+    this.finished,
+    this.languageCode,
+    this.speakerLabel,
+    this.startOffset,
+    this.endOffset,
+    this.words,
+  });
 
   /// Transcription text.
   final String? text;
 
   /// Whether this is the end of the transcription.
   final bool? finished;
+
+  /// The BCP-47 language code reported by the server.
+  final String? languageCode;
+
+  /// The speaker identifier reported by the server, such as `spk_1`.
+  final String? speakerLabel;
+
+  /// Start time relative to the start of the audio.
+  ///
+  /// Null if omitted or if the server's duration string cannot be parsed.
+  final Duration? startOffset;
+
+  /// End time relative to the start of the audio.
+  ///
+  /// Null if omitted or if the server's duration string cannot be parsed.
+  final Duration? endOffset;
+
+  /// Individual words and their timing, when supplied by the server.
+  ///
+  /// Availability depends on the model and backend. Utterance offsets do not
+  /// imply that word timing is available.
+  final List<WordInfo>? words;
+}
+
+/// A recognized word and its timing in the audio stream.
+class WordInfo {
+  /// Creates word timing information.
+  const WordInfo({this.word, this.startOffset, this.endOffset});
+
+  /// The recognized word.
+  final String? word;
+
+  /// Start time relative to the start of the audio.
+  ///
+  /// Null if omitted or if the server's duration string cannot be parsed.
+  final Duration? startOffset;
+
+  /// End time relative to the start of the audio.
+  ///
+  /// Null if omitted or if the server's duration string cannot be parsed.
+  final Duration? endOffset;
 }
 
 /// Content generated by the model in a live stream.
@@ -304,14 +427,18 @@ class LiveServerContent implements LiveServerMessage {
   ///
   /// [modelTurn] (optional): The content generated by the model.
   /// [turnComplete] (optional): Indicates if the turn is complete.
+  /// [generationComplete] (optional): Indicates if generation is complete.
   /// [interrupted] (optional): Indicates if the generation was interrupted.
   /// [inputTranscription] (optional): The input transcription.
+  /// [interimInputTranscription] (optional): A revisable input transcription.
   /// [outputTranscription] (optional): The output transcription.
   LiveServerContent({
     this.modelTurn,
     this.turnComplete,
+    this.generationComplete,
     this.interrupted,
     this.inputTranscription,
+    this.interimInputTranscription,
     this.outputTranscription,
   });
 
@@ -319,9 +446,16 @@ class LiveServerContent implements LiveServerMessage {
   /// The content generated by the model.
   final Content? modelTurn;
 
-  /// Whether the turn is complete. If true, indicates that the model is done
-  /// generating.
+  /// Whether the model has completed its turn.
+  ///
+  /// This can arrive after [generationComplete] while audio plays back.
   final bool? turnComplete;
+
+  /// Whether the model has finished generating content.
+  ///
+  /// An interrupted turn may complete without this flag. This flag does not
+  /// indicate that the client has finished playing the generated audio.
+  final bool? generationComplete;
 
   /// Whether generation was interrupted. If true, indicates that a
   /// client message has interrupted current model
@@ -332,6 +466,11 @@ class LiveServerContent implements LiveServerMessage {
   /// The transcription is independent to the model turn which means it doesn't
   /// imply any ordering between transcription and model turn.
   final Transcription? inputTranscription;
+
+  /// A low-latency input transcript updated while the user is speaking.
+  ///
+  /// These updates may be revised; do not treat them as final transcript text.
+  final Transcription? interimInputTranscription;
 
   /// The output transcription.
   ///
@@ -712,12 +851,25 @@ LiveServerMessage _parseServerMessage(Object jsonObject) {
     }
     final interrupted = serverContentJson['interrupted'] as bool?;
     Transcription? _parseTranscription(String key) {
-      if (serverContentJson.containsKey(key)) {
-        final transcriptionJson =
-            serverContentJson[key] as Map<String, dynamic>;
+      final transcriptionJson = serverContentJson[key] as Map<String, dynamic>?;
+      if (transcriptionJson != null) {
         return Transcription(
           text: transcriptionJson['text'] as String?,
           finished: transcriptionJson['finished'] as bool?,
+          languageCode: transcriptionJson['languageCode'] as String?,
+          speakerLabel: transcriptionJson['speakerLabel'] as String?,
+          startOffset: _parseTranscriptionOffset(
+            transcriptionJson['startOffset'],
+          ),
+          endOffset: _parseTranscriptionOffset(transcriptionJson['endOffset']),
+          words: (transcriptionJson['words'] as List?)?.map((word) {
+            final wordJson = word as Map<String, dynamic>;
+            return WordInfo(
+              word: wordJson['word'] as String?,
+              startOffset: _parseTranscriptionOffset(wordJson['startOffset']),
+              endOffset: _parseTranscriptionOffset(wordJson['endOffset']),
+            );
+          }).toList(),
         );
       }
       return null;
@@ -726,8 +878,12 @@ LiveServerMessage _parseServerMessage(Object jsonObject) {
     return LiveServerContent(
       modelTurn: modelTurn,
       turnComplete: turnComplete,
+      generationComplete: serverContentJson['generationComplete'] as bool?,
       interrupted: interrupted,
       inputTranscription: _parseTranscription('inputTranscription'),
+      interimInputTranscription: _parseTranscription(
+        'interimInputTranscription',
+      ),
       outputTranscription: _parseTranscription('outputTranscription'),
     );
   } else if (json.containsKey('toolCall')) {
@@ -774,6 +930,10 @@ LiveServerMessage _parseServerMessage(Object jsonObject) {
     log('Unrecognized LiveServerMessage: ${json.keys}');
     return const _UnknownLiveServerMessage();
   }
+}
+
+Duration? _parseTranscriptionOffset(Object? value) {
+  return value == null ? null : parseProtoDuration(value as String);
 }
 
 VoiceActivityType _parseVoiceActivityType(Object? rawType) {
