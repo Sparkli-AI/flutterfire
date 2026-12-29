@@ -12,11 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import 'package:web_socket_channel/html.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
-/// Opens a WebSocket connection to [uri] on platforms without `dart:io`.
-///
-/// [headers] are not sent: browsers do not allow setting headers on a
-/// WebSocket handshake.
-WebSocketChannel connectWebSocket(Uri uri, Map<String, String> headers) =>
-    WebSocketChannel.connect(uri);
+/// Opens a WebSocket, aborting the browser connection attempt on timeout.
+Future<WebSocketChannel> connectWebSocket({
+  required Uri uri,
+  required Map<String, String> headers,
+  required Duration timeout,
+}) async {
+  final channel = HtmlWebSocketChannel.connect(uri);
+  try {
+    await channel.ready.timeout(timeout);
+    return channel;
+  } on Object {
+    // Closing the channel sink waits for readiness; close the attempt itself.
+    channel.innerWebSocket.close();
+    rethrow;
+  }
+}

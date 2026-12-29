@@ -49,22 +49,72 @@ class LiveSession {
     this._tools,
     this._liveGenerationConfig,
     this._extraConfig = const {},
-    LiveWebSocketConnector? connector,
-  }) : _connector = connector ?? connectWebSocket,
-       _messageController = StreamController<LiveServerResponse>.broadcast() {
+    this._useEphemeralToken = false,
+    this._connector,
+  }) : _messageController = StreamController<LiveServerResponse>.broadcast() {
     _listenToWebSocket();
   }
 
   /// Internal constructor for testing.
   @visibleForTesting
-  factory LiveSession.forTesting(WebSocketChannel ws) {
+  factory LiveSession.forTesting(
+    WebSocketChannel ws, {
+    bool useEphemeralToken = false,
+  }) {
     return LiveSession._(
       ws,
       uri: '',
-      headersProvider: () => const <String, String>{},
+      headersProvider: () => const {},
       modelString: '',
+      useEphemeralToken: useEphemeralToken,
     );
   }
+
+  /// Connects directly to the Gemini Live API with a constrained ephemeral token.
+  ///
+  /// Mint [token] on a trusted server with the model and session configuration
+  /// locked into the token, including transcription settings. Wait for
+  /// [LiveServerSetupComplete] on [receive] before sending audio.
+  /// Only [model] is sent in the client setup. Never pass
+  /// a long-lived API key. Both a bare model ID and `models/` resource are accepted.
+  ///
+  /// This connection does not use Firebase Auth or App Check. Verify them on the
+  /// server before minting the token. Connection errors omit provider details
+  /// because they can contain the token. To reconnect, mint a fresh token and
+  /// call this method again; [resumeSession] is unavailable for these sessions.
+  static Future<LiveSession> connectWithEphemeralToken({
+    required String token,
+    required String model,
+  }) async {
+    if (!token.startsWith('auth_tokens/') ||
+        token.length == 'auth_tokens/'.length ||
+        token.contains(RegExp(r'\s'))) {
+      throw ArgumentError('Expected a Gemini Live ephemeral token.');
+    }
+    if (!RegExp(r'^(?:models/)?[a-zA-Z0-9][a-zA-Z0-9._-]*$').hasMatch(model)) {
+      throw ArgumentError('Expected a Gemini Live model ID.');
+    }
+    final uri = Uri(
+      scheme: 'wss',
+      host: 'generativelanguage.googleapis.com',
+      path:
+          '/ws/google.ai.generativelanguage.v1beta.GenerativeService.'
+          'BidiGenerateContentConstrained',
+      queryParameters: {'access_token': token},
+    );
+    return create(
+      uri: uri.toString(),
+      headersProvider: () => const {},
+      modelString: model.startsWith('models/') ? model : 'models/$model',
+      useEphemeralToken: true,
+    );
+  }
+
+  // Bound connection setup independently of server setup acknowledgement.
+  static const _connectionTimeout = Duration(seconds: 10);
+
+  // Cleanup must finish even when a peer or paused listener does not respond.
+  static const _closeTimeout = Duration(seconds: 1);
 
   /// Establishes a connection to a live generation service.
   ///
@@ -88,37 +138,45 @@ class LiveSession {
     SessionResumptionConfig? sessionResumption,
     LiveGenerationConfig? liveGenerationConfig,
     Map<String, Object?> extraConfig = const {},
+    bool useEphemeralToken = false,
     @visibleForTesting LiveWebSocketConnector? connector,
   }) async {
-    final effectiveConnector = connector ?? connectWebSocket;
-    final ws = await _performWebSocketSetup(
-      uri: uri,
-      headers: await headersProvider(),
-      modelString: modelString,
-      systemInstruction: systemInstruction,
-      tools: tools,
-      sessionResumption: sessionResumption,
-      liveGenerationConfig: liveGenerationConfig,
-      extraConfig: extraConfig,
-      connector: effectiveConnector,
-    );
+    final WebSocketChannel ws;
+    try {
+      ws = await _performWebSocketSetup(
+        uri: uri,
+        headers: await headersProvider(),
+        connector: connector,
+        modelString: modelString,
+        systemInstruction: systemInstruction,
+        tools: tools,
+        sessionResumption: sessionResumption,
+        liveGenerationConfig: liveGenerationConfig,
+        extraConfig: extraConfig,
+      );
+    } on Object {
+      if (!useEphemeralToken) rethrow;
+      throw LiveWebSocketClosedException('The Live API connection failed.');
+    }
     return LiveSession._(
       ws,
-      uri: uri,
+      uri: useEphemeralToken ? '' : uri,
       headersProvider: headersProvider,
       modelString: modelString,
       systemInstruction: systemInstruction,
       tools: tools,
       liveGenerationConfig: liveGenerationConfig,
       extraConfig: extraConfig,
-      connector: effectiveConnector,
+      connector: connector,
+      useEphemeralToken: useEphemeralToken,
     );
   }
 
   // Persisted values for session resumption.
   final String _uri;
   final LiveHeadersProvider _headersProvider;
-  final LiveWebSocketConnector _connector;
+  final LiveWebSocketConnector? _connector;
+  final bool _useEphemeralToken;
   final String _modelString;
   final Content? _systemInstruction;
   final List<Tool>? _tools;
@@ -133,7 +191,7 @@ class LiveSession {
     required String uri,
     required Map<String, String> headers,
     required String modelString,
-    required LiveWebSocketConnector connector,
+    required LiveWebSocketConnector? connector,
     Content? systemInstruction,
     List<Tool>? tools,
     SessionResumptionConfig? sessionResumption,
@@ -170,11 +228,26 @@ class LiveSession {
     };
 
     final request = jsonEncode(setupJson);
-    final ws = connector(Uri.parse(uri), headers);
-    await ws.ready;
-
-    ws.sink.add(request);
-    return ws;
+    final ws = connector != null
+        ? connector(Uri.parse(uri), headers)
+        : await connectWebSocket(
+            uri: Uri.parse(uri),
+            headers: headers,
+            timeout: _connectionTimeout,
+          );
+    try {
+      if (connector != null) await ws.ready.timeout(_connectionTimeout);
+      ws.sink.add(request);
+      return ws;
+    } on Object {
+      try {
+        // Preserve bounded cleanup if sending the setup message fails.
+        await ws.sink.close().timeout(_closeTimeout);
+      } on Object {
+        // Preserve the setup failure when best-effort cleanup also fails.
+      }
+      rethrow;
+    }
   }
 
   void _listenToWebSocket() {
@@ -191,22 +264,22 @@ class LiveSession {
           }
         } catch (e) {
           if (!_messageController.isClosed && _messageController.hasListener) {
-            _messageController.addError(e);
+            _messageController.addError(_connectionError(e));
           } else {
             log(
               'live_session: Dropped parse error because no listeners',
-              error: e,
+              error: _connectionError(e),
             );
           }
         }
       },
       onError: (error) {
         if (!_messageController.isClosed && _messageController.hasListener) {
-          _messageController.addError(error);
+          _messageController.addError(_connectionError(error));
         } else {
           log(
             'live_session: Dropped stream error because no listeners',
-            error: error,
+            error: _connectionError(error),
           );
         }
       },
@@ -229,6 +302,9 @@ class LiveSession {
   Future<void> resumeSession({
     SessionResumptionConfig? sessionResumption,
   }) async {
+    if (_useEphemeralToken) {
+      throw StateError('Mint a fresh ephemeral token to reconnect.');
+    }
     try {
       await _wsSubscription.cancel().timeout(
         const Duration(seconds: 2),
@@ -281,7 +357,7 @@ class LiveSession {
         ? LiveClientContent(turns: [input], turnComplete: turnComplete)
         : LiveClientContent(turnComplete: turnComplete);
     var clientJson = jsonEncode(clientMessage.toJson());
-    _ws.sink.add(clientJson);
+    _send(clientJson);
   }
 
   /// Sends tool responses for function calling to the server.
@@ -295,7 +371,7 @@ class LiveSession {
     );
     _checkWsStatus();
     var clientJson = jsonEncode(toolResponse.toJson());
-    _ws.sink.add(clientJson);
+    _send(clientJson);
   }
 
   /// Sends audio data to the server in realtime.
@@ -307,7 +383,7 @@ class LiveSession {
     _checkWsStatus();
     var clientMessage = LiveClientRealtimeInput.audio(audio);
     var clientJson = jsonEncode(clientMessage.toJson());
-    _ws.sink.add(clientJson);
+    _send(clientJson);
   }
 
   /// Sends video data to the server in realtime.
@@ -319,7 +395,7 @@ class LiveSession {
     _checkWsStatus();
     var clientMessage = LiveClientRealtimeInput.video(video);
     var clientJson = jsonEncode(clientMessage.toJson());
-    _ws.sink.add(clientJson);
+    _send(clientJson);
   }
 
   /// Sends text data to the server in realtime.
@@ -331,7 +407,7 @@ class LiveSession {
     _checkWsStatus();
     var clientMessage = LiveClientRealtimeInput.text(text);
     var clientJson = jsonEncode(clientMessage.toJson());
-    _ws.sink.add(clientJson);
+    _send(clientJson);
   }
 
   /// Manually marks the start of user activity, using the realtime API.
@@ -349,7 +425,7 @@ class LiveSession {
     _checkWsStatus();
     var clientMessage = LiveClientRealtimeInput.activityStart();
     var clientJson = jsonEncode(clientMessage.toJson());
-    _ws.sink.add(clientJson);
+    _send(clientJson);
   }
 
   /// Manually marks the end of user activity, using the realtime API.
@@ -364,7 +440,7 @@ class LiveSession {
     _checkWsStatus();
     var clientMessage = LiveClientRealtimeInput.activityEnd();
     var clientJson = jsonEncode(clientMessage.toJson());
-    _ws.sink.add(clientJson);
+    _send(clientJson);
   }
 
   /// Signals that the current audio stream has ended.
@@ -374,53 +450,57 @@ class LiveSession {
     _checkWsStatus();
     var clientMessage = LiveClientRealtimeInput.audioStreamEnd();
     var clientJson = jsonEncode(clientMessage.toJson());
-    _ws.sink.add(clientJson);
+    _send(clientJson);
   }
 
-  /// Receives messages from the server.
-  ///
-  /// Returns a [Stream] of [LiveServerResponse] objects representing the
-  /// messages received from the server. The stream will stops once the server
-  /// sends turn complete message.
+  /// Receives server messages across turns until the connection closes.
   Stream<LiveServerResponse> receive() async* {
     _checkWsStatus();
-
-    await for (final result in _messageController.stream) {
-      yield result;
-    }
+    // Forward cancellation immediately even when the browser socket is idle.
+    yield* _messageController.stream;
   }
 
   /// Closes the WebSocket connection.
   Future<void> close() async {
+    await Future.wait([
+      _closeResource(_wsSubscription.cancel, 'subscription'),
+      _closeResource(_messageController.close, 'messages'),
+      _closeResource(_ws.sink.close, 'socket'),
+    ]);
+  }
+
+  Future<void> _closeResource(
+    Future<void> Function() close,
+    String resource,
+  ) async {
     try {
-      await _wsSubscription.cancel().timeout(
-        const Duration(seconds: 1),
-        onTimeout: () {
-          log(
-            'live_session.close: cancel timed out',
-            error: TimeoutException('Cancel timed out'),
-          );
-        },
-      );
-      if (!_messageController.isClosed) {
-        await _messageController.close();
-      }
-      await _ws.sink.close().timeout(
-        const Duration(seconds: 1),
-        onTimeout: () {
-          log(
-            'live_session.close: sink close timed out',
-            error: TimeoutException('Sink close timed out'),
-          );
-        },
-      );
+      await close().timeout(_closeTimeout);
     } catch (e) {
-      log('live_session.close: error during close', error: e);
+      log(
+        'live_session.close: $resource cleanup failed',
+        error: _connectionError(e),
+      );
+    }
+  }
+
+  Object _connectionError(Object error) => _useEphemeralToken
+      ? LiveWebSocketClosedException('The Live API connection failed.')
+      : error;
+
+  void _send(String message) {
+    try {
+      _ws.sink.add(message);
+    } on Object {
+      if (!_useEphemeralToken) rethrow;
+      throw LiveWebSocketClosedException('The Live API connection failed.');
     }
   }
 
   void _checkWsStatus() {
     if (_ws.closeCode != null) {
+      if (_useEphemeralToken) {
+        throw LiveWebSocketClosedException('The Live API connection closed.');
+      }
       var message =
           'WebSocket Closed, closeCode: ${_ws.closeCode}, closeReason: ${_ws.closeReason}';
 
