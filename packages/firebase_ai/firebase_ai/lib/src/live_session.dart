@@ -377,17 +377,15 @@ class LiveSession {
     _ws.sink.add(clientJson);
   }
 
-  /// Receives messages from the server.
+  /// Receives messages from the server until the connection closes.
   ///
-  /// Returns a [Stream] of [LiveServerResponse] objects representing the
-  /// messages received from the server. The stream will stops once the server
-  /// sends turn complete message.
+  /// A message that can't be parsed is delivered as a stream error, and the
+  /// messages after it still arrive.
   Stream<LiveServerResponse> receive() async* {
     _checkWsStatus();
 
-    await for (final result in _messageController.stream) {
-      yield result;
-    }
+    // `await for` would end the stream at the first error.
+    yield* _messageController.stream;
   }
 
   /// Closes the WebSocket connection.

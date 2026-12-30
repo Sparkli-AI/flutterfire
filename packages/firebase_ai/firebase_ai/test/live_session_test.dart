@@ -202,6 +202,30 @@ void main() {
       fakeWs.close();
     });
 
+    test('receive delivers the messages after an unreadable frame', () async {
+      final fakeWs = FakeWebSocketChannel();
+      final session = LiveSession.forTesting(fakeWs);
+
+      final errors = <Object>[];
+      final nextMessage = Completer<LiveServerMessage>();
+      final subscription = session.receive().listen(
+        (response) => nextMessage.complete(response.message),
+        onError: errors.add,
+      );
+
+      fakeWs.emit('not JSON');
+      fakeWs.emit('{"setupComplete": {}}');
+
+      expect(
+        await nextMessage.future.timeout(const Duration(seconds: 5)),
+        isA<LiveServerSetupComplete>(),
+      );
+      expect(errors, [isA<FormatException>()]);
+
+      await subscription.cancel();
+      fakeWs.close();
+    });
+
     test('receive stays open after an unrecognized frame', () async {
       final fakeWs = FakeWebSocketChannel();
       final session = LiveSession.forTesting(fakeWs);
